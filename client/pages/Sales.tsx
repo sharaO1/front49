@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import {
   Card,
   CardContent,
@@ -296,6 +296,8 @@ export default function Sales() {
   const isMobile = useIsMobile();
   const [barcodeBuffer, setBarcodeBuffer] = useState("");
   const barcodeTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const barcodeScanTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const justScannedRef = useRef(false);
   const quantityInputRef = useRef<HTMLInputElement | null>(null);
 
   const closeExportLayers = () => {
@@ -338,45 +340,72 @@ export default function Sales() {
   });
   const { toast } = useToast();
 
-  const handleBarcodeScanned = (sku: string) => {
-    // Ignore barcode if an item is already selected but not added yet
-    if (currentItem.productId) {
-      return;
-    }
+  const handleBarcodeScanned = useCallback(
+    (sku: string) => {
+      const product = products.find(
+        (p) => p.sku?.toLowerCase() === sku.toLowerCase(),
+      );
+      if (!product) {
+        toast({
+          title: "Product Not Found",
+          description: `No product found with SKU: ${sku}`,
+          variant: "destructive",
+        });
+        return;
+      }
 
-    const product = products.find(
-      (p) => p.sku?.toLowerCase() === sku.toLowerCase(),
-    );
-    if (!product) {
-      toast({
-        title: "Product Not Found",
-        description: `No product found with SKU: ${sku}`,
-        variant: "destructive",
+      const wasDialogClosed = !isCreateDialogOpen;
+
+      // Mark that a barcode was just scanned to prevent accidental invoice creation
+      justScannedRef.current = true;
+      if (barcodeScanTimeoutRef.current) {
+        clearTimeout(barcodeScanTimeoutRef.current);
+      }
+      barcodeScanTimeoutRef.current = setTimeout(() => {
+        justScannedRef.current = false;
+      }, 500);
+
+      // Set current item (this will select it in the product dropdown)
+      setCurrentItem({
+        productId: product.id,
+        productName: product.name,
+        quantity: 1,
+        unitPrice: product.unitPrice,
+        discount: 0,
       });
-      return;
-    }
 
-    const wasDialogClosed = !isCreateDialogOpen;
-
-    setCurrentItem({
-      productId: product.id,
-      productName: product.name,
-      quantity: 1,
-      unitPrice: product.unitPrice,
-      discount: 0,
-    });
-
-    if (wasDialogClosed) {
-      setIsCreateDialogOpen(true);
-      // Give dialog time to render and focus quantity input
-      setTimeout(() => {
+      if (wasDialogClosed) {
+        setIsCreateDialogOpen(true);
+        // Give dialog time to render and focus quantity input
+        setTimeout(() => {
+          quantityInputRef.current?.focus();
+        }, 100);
+      } else {
+        // Dialog is already open, focus quantity input immediately
         quantityInputRef.current?.focus();
-      }, 100);
+      }
+    },
+    [products, isCreateDialogOpen, toast],
+  );
+
+  // Reset form state when dialog closes, and focus body when dialog opens to enable barcode scanning
+  useEffect(() => {
+    if (!isCreateDialogOpen) {
+      clearNewInvoice();
     } else {
-      // Dialog is already open, focus quantity input immediately
-      quantityInputRef.current?.focus();
+      // When dialog opens, blur any focused input to allow barcode scanning
+      setTimeout(() => {
+        const activeElement = document.activeElement as HTMLElement;
+        if (
+          (activeElement && activeElement.tagName === "INPUT") ||
+          activeElement?.tagName === "SELECT" ||
+          activeElement?.tagName === "BUTTON"
+        ) {
+          activeElement.blur();
+        }
+      }, 100);
     }
-  };
+  }, [isCreateDialogOpen]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -414,7 +443,12 @@ export default function Sales() {
         }
 
         // If no product selected and dialog is open, create invoice
-        if (!currentItem.productId && isCreateDialogOpen) {
+        // But don't do this if a barcode was just scanned (prevents error)
+        if (
+          !currentItem.productId &&
+          isCreateDialogOpen &&
+          !justScannedRef.current
+        ) {
           createInvoice();
         }
         return;
@@ -424,8 +458,17 @@ export default function Sales() {
         return;
       }
 
-      // Don't intercept keyboard if typing in any input field
-      if (isItemRelatedInput || isOtherInput) {
+      // Allow barcode scanning even if Select is focused, but not text inputs or textareas
+      if (isItemRelatedInput) {
+        return;
+      }
+
+      // Allow barcode input if a text input is focused but only certain ones (prevent barcode in text inputs)
+      if (activeElement?.tagName === "INPUT" && !isItemRelatedInput) {
+        return;
+      }
+
+      if (activeElement?.tagName === "TEXTAREA") {
         return;
       }
 
@@ -1139,7 +1182,10 @@ export default function Sales() {
   const clearCurrentItem = () => {
     // Blur any focused input to prevent scanned SKU from going to quantity field
     const activeElement = document.activeElement as HTMLElement;
-    if (activeElement && (activeElement.id === "quantity" || activeElement.id === "discount")) {
+    if (
+      activeElement &&
+      (activeElement.id === "quantity" || activeElement.id === "discount")
+    ) {
       activeElement.blur();
     }
     setCurrentItem({
